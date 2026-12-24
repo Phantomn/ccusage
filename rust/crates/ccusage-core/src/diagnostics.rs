@@ -36,6 +36,15 @@ impl SkipKind {
         Self::MissingForkParent,
     ];
 
+    /// Returns a number that [`Self::from_code`] turns back into this kind.
+    pub fn code(self) -> u64 {
+        self as u64
+    }
+
+    pub fn from_code(code: u64) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.code() == code)
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Unreadable => "unreadable",
@@ -262,6 +271,17 @@ impl Diagnostics {
 
     pub fn isolated(&self) -> Self {
         Self::new(self.source)
+    }
+
+    /// Returns the line, kind and detail of every skip, or `None` when they do not tell the whole story: a note, a skipped input, or more records than the kept samples.
+    pub fn record_skips(&self) -> Option<Vec<(u32, SkipKind, String)>> {
+        let state = self.state();
+        let samples = state.tallies.iter().flat_map(|tally| &tally.samples);
+        let skips = samples
+            .map(|skip| Some((skip.line?, skip.kind, skip.detail.clone())))
+            .collect::<Option<Vec<_>>>()?;
+        let recorded = state.tallies.iter().map(Tally::skips).sum::<u64>();
+        (state.notes.is_empty() && recorded == skips.len() as u64).then_some(skips)
     }
 
     pub fn is_empty(&self) -> bool {

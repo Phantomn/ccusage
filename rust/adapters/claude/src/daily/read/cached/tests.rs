@@ -1,6 +1,6 @@
 use std::{fmt::Write, fs, path::Path};
 
-use ccusage_adapter_common::unit_cache::{FileVersion, Reading, UnitCache, unseal};
+use ccusage_adapter_common::unit_cache::{Decoder, FileVersion, Reading, UnitCache, seal, unseal};
 use ccusage_core::{Diagnostics, cli::SharedArgs, cost::PriceTable};
 use ccusage_test_support::{Environment, Fixture};
 use jiff::tz::TimeZone as JiffTimeZone;
@@ -64,8 +64,7 @@ fn is_current(path: &Path) -> bool {
     let cache = UnitCache::open("claude").unwrap();
     let version = FileVersion::of(path).unwrap();
     cache.get_file(path).is_some_and(|unit| {
-        unseal(&unit, FORMAT, path, version)
-            .is_some_and(|unsealed| unsealed.unchanged && unsealed.end == version.len())
+        unseal(&unit, FORMAT, path, version).is_some_and(|unsealed| unsealed.unchanged)
     })
 }
 
@@ -252,4 +251,91 @@ fn the_cache_stays_off_unless_enabled() {
     ])
     .run(|| assert!(UnitCache::open("claude").is_none()));
     assert!(!fixture.path("cache").exists());
+}
+
+const MALFORMED: &str =
+    "{\"timestamp\":\"2026-01-02T03:04:05Z\",\"message\":{\"usage\":{\"input_tokens\":\"bad\"}}}\n";
+
+/// Reads after the contents changed behind the cache's back, so only a read that skips the file still matches.
+fn assert_served_from_the_cache(path: &Path) {
+    let expected = read(path, None);
+    let contents = fs::read(path).unwrap();
+    let modified = fs::metadata(path).unwrap().modified().unwrap();
+    let cache = UnitCache::open("claude").unwrap();
+    let unit = cache.get_file(path).unwrap();
+    fs::write(path, " ".repeat(contents.len())).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let version = FileVersion::of(path).unwrap();
+    let old = unseal_any(&unit);
+    cache.put_file(path, seal(FORMAT, path, version, old.0, &old.1).unwrap());
+    drop(cache);
+    let cache = UnitCache::open("claude").unwrap();
+    assert_eq!(read(path, Some(&cache)), expected);
+    fs::write(path, contents).unwrap();
+}
+
+/// Returns the covered length and body of a unit without checking the file.
+fn unseal_any(unit: &[u8]) -> (u64, Vec<u8>) {
+    let mut decoder = Decoder(&unit[..unit.len() - 8]);
+    decoder.number().unwrap();
+    decoder.bytes().unwrap();
+    for _ in 0..5 {
+        decoder.number().unwrap();
+    }
+    let end = decoder.number().unwrap();
+    decoder.number().unwrap();
+    (end, decoder.0.to_vec())
+}
+
+#[test]
+fn unchanged_transcripts_with_warnings_or_an_unterminated_line_are_not_read_again() {
+    let fixture = Fixture::new();
+    let truncated = r#"{"timestamp":"2026-01-02T03:04:09Z","message":{"usage":{"inp"#;
+    let last = line(9, 90, "");
+    with_cache_dir(&fixture, || {
+        for (index, contents) in [
+            transcript(0..5),
+            transcript(0..3) + MALFORMED + &transcript(3..5),
+            transcript(0..5) + last.trim_end(),
+            transcript(0..5) + truncated,
+            MALFORMED.to_owned() + &transcript(0..5) + truncated,
+            transcript(0..5) + r#"{"type":"user"}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = fixture.write_file(format!("projects/app/session-{index}.jsonl"), contents);
+            assert_matches_plain_read(&path);
+            assert_served_from_the_cache(&path);
+        }
+    });
+}
+
+#[test]
+fn warnings_and_unterminated_lines_stay_right_while_a_transcript_grows() {
+    let fixture = Fixture::new();
+    let last = line(9, 90, "");
+    let (start, rest) = last.split_at(last.len() / 2);
+    with_cache_dir(&fixture, || {
+        let path = fixture.write_file(SESSION, MALFORMED.to_owned() + &transcript(0..3));
+        assert_matches_plain_read(&path);
+        for more in [
+            transcript(3..5),
+            start.to_owned(),
+            rest.to_owned(),
+            MALFORMED.to_owned(),
+            line(10, 100, "").trim_end().to_owned(),
+            "\n".to_owned(),
+            transcript(11..12),
+        ] {
+            append(&path, &more);
+            assert_matches_plain_read(&path);
+            assert_matches_plain_read(&path);
+        }
+    });
 }

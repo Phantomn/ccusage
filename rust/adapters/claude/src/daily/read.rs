@@ -389,6 +389,8 @@ fn read_dedup_records<E>(
 struct Scan {
     /// Bytes read through the last line terminator.
     terminated_bytes: u64,
+    /// Number of the last line if it has no terminator.
+    unterminated_line: Option<u32>,
     /// Whether lines appended later parse the same without the lines read so far.
     resumable: bool,
 }
@@ -403,12 +405,15 @@ fn scan_records(
     let mut recorded_session_id = Arc::clone(path_session_id);
     let mut response_chains = ResponseChains::new(path_session_id);
     let mut terminated_bytes = 0;
+    let mut unterminated_line = None;
     let policy = ReadPolicy {
         offset,
         ..READ_POLICY
     };
     let _ = jsonl::read(path, Some(diagnostics), policy, |current, _, _| {
-        if !current.unterminated() {
+        if current.unterminated() {
+            unterminated_line = Some(current.number());
+        } else {
             terminated_bytes += current.raw.len() as u64;
         }
         let line = current.bytes();
@@ -497,6 +502,7 @@ fn scan_records(
     });
     Scan {
         terminated_bytes,
+        unterminated_line,
         resumable: !response_chains.is_tracking(),
     }
 }

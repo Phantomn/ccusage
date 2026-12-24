@@ -3,7 +3,9 @@ use std::{borrow::Cow, path::Path, sync::Arc};
 use ccusage_adapter_common::unit_cache::{
     Decoder, FileVersion, UnitCache, put_bytes, put_number, seal, unseal,
 };
-use ccusage_core::{CacheCreationRaw, Diagnostics, Speed, TokenUsageRaw, fast::FxHashMap};
+use ccusage_core::{
+    CacheCreationRaw, Diagnostics, Skip, SkipKind, Speed, TokenUsageRaw, fast::FxHashMap,
+};
 
 use super::{Admitted, scan_records};
 use crate::{
@@ -44,31 +46,48 @@ pub(super) fn read<E>(
         .and_then(|unit| unseal(unit, FORMAT, path, version))
         && let Some(stored) = Stored::open(unsealed.body, path_session)
     {
-        if unsealed.unchanged && unsealed.end == version.len() {
-            if stored
-                .replay(path_session, build, &mut entries, None)
-                .is_some()
+        if unsealed.unchanged {
+            let replayed = stored.replay(path_session, |key, admitted, line, _| {
+                build(key, admitted, line, &mut entries);
+            });
+            if let Some(ending) = replayed
+                && (ending.unterminated_from.is_some() || unsealed.end == version.len())
             {
+                ending.report(path, diagnostics);
                 return entries;
             }
-        } else if stored.resumable {
+            entries.clear();
+        }
+        if stored.resumable {
             let mut encoder = Encoder::default();
-            if stored
-                .replay(path_session, build, &mut entries, Some(&mut encoder))
-                .is_some()
-                && let Some(unit) = scan_into(
+            let replayed = stored.replay(path_session, |key, admitted, line, terminated| {
+                if terminated {
+                    encoder.push(&key, &admitted, line);
+                    build(key, admitted, line, &mut entries);
+                }
+            });
+            if let Some(mut ending) = replayed {
+                ending.drop_unterminated();
+                let local = diagnostics.isolated();
+                let unit = scan_into(
                     path,
                     path_session,
                     unsealed.end,
                     version,
-                    &diagnostics.isolated(),
+                    &local,
                     encoder,
+                    &ending.skips,
                     build,
                     &mut entries,
-                )
-            {
-                cache.put_file(path, unit);
-                return entries;
+                );
+                // NOTE(2026-12-24): Lines are numbered from the resumed offset, so a new skip needs the full read to name its line.
+                if let Some(unit) = unit
+                    && local.is_empty()
+                {
+                    ending.report(path, diagnostics);
+                    cache.put_file(path, unit);
+                    return entries;
+                }
             }
         }
         // NOTE(2026-12-24): A failed replay or resume may have built some records. The full read below builds them all again.
@@ -82,6 +101,7 @@ pub(super) fn read<E>(
         version,
         &local,
         Encoder::default(),
+        &[],
         build,
         &mut entries,
     ) {
@@ -91,7 +111,7 @@ pub(super) fn read<E>(
     entries
 }
 
-/// Reads from `offset` and returns the unit to store. A file with diagnostics is not stored, so every run reports them.
+/// Reads from `offset` and returns the unit to store, unless the diagnostics are more than a unit can hold.
 #[expect(clippy::too_many_arguments, reason = "the read state of one file")]
 fn scan_into<E>(
     path: &Path,
@@ -100,6 +120,7 @@ fn scan_into<E>(
     version: FileVersion,
     diagnostics: &Diagnostics,
     mut encoder: Encoder,
+    earlier_skips: &[(u32, SkipKind, String)],
     build: &mut Build<'_, E>,
     entries: &mut Vec<E>,
 ) -> Option<Vec<u8>> {
@@ -109,23 +130,30 @@ fn scan_into<E>(
         offset,
         diagnostics,
         |key, admitted, line, terminated| {
-            // NOTE(2026-12-24): The writer may still complete an unterminated last line. Count it now and read it again next time.
-            if terminated {
-                encoder.push(&key, &admitted, line);
+            if !terminated {
+                encoder.start_unterminated();
             }
+            encoder.push(&key, &admitted, line);
             build(key, admitted, line, entries);
         },
     );
-    if !diagnostics.is_empty() {
-        return None;
-    }
+    let mut skips = earlier_skips.to_vec();
+    let (last, terminated): (Vec<_>, Vec<_>) = diagnostics
+        .record_skips()?
+        .into_iter()
+        .partition(|(line, ..)| Some(*line) == scan.unterminated_line);
+    skips.extend(terminated);
+    let ending = Ending {
+        unterminated_from: scan.unterminated_line.map(|_| skips.len()),
+        skips: skips.into_iter().chain(last).collect(),
+    };
     let end = offset + scan.terminated_bytes;
     seal(
         FORMAT,
         path,
         version,
         end,
-        &encoder.finish(path_session, scan.resumable),
+        &encoder.finish(path_session, scan.resumable, &ending),
     )
 }
 
@@ -135,6 +163,46 @@ struct Encoder {
     strings: FxHashMap<Box<str>, u64>,
     records: u64,
     timestamp: i64,
+    /// Where the records of an unterminated last line start, and how many come before.
+    unterminated: Option<(usize, u64)>,
+}
+
+/// What a unit holds after its records. Most files need none of it.
+#[derive(Default)]
+struct Ending {
+    // NOTE(2026-12-24): The writer may still complete an unterminated last line. Its records and skips count while the file is unchanged, and a resumed read parses the line again.
+    /// Index of the first skip in an unterminated last line, if the file ends in one.
+    unterminated_from: Option<usize>,
+    skips: Vec<(u32, SkipKind, String)>,
+}
+
+impl Ending {
+    fn drop_unterminated(&mut self) {
+        if let Some(from) = self.unterminated_from.take() {
+            self.skips.truncate(from);
+        }
+    }
+
+    fn report(&self, path: &Path, diagnostics: &Diagnostics) {
+        for (line, kind, detail) in &self.skips {
+            diagnostics.record(Skip::record(path, *line, *kind, detail));
+        }
+    }
+
+    fn take(decoder: &mut Decoder<'_>) -> Option<Self> {
+        let mut skips = Vec::new();
+        for _ in 0..decoder.number()? {
+            skips.push((
+                u32::try_from(decoder.number()?).ok()?,
+                SkipKind::from_code(decoder.number()?)?,
+                decoder.str()?.to_owned(),
+            ));
+        }
+        Some(Self {
+            unterminated_from: None,
+            skips,
+        })
+    }
 }
 
 const SPEED: u64 = 1;
@@ -235,12 +303,34 @@ impl Encoder {
         self.records += 1;
     }
 
-    fn finish(self, path_session: &str, resumable: bool) -> Vec<u8> {
+    fn start_unterminated(&mut self) {
+        if self.unterminated.is_none() {
+            self.unterminated = Some((self.body.len(), self.records));
+        }
+    }
+
+    fn finish(self, path_session: &str, resumable: bool, ending: &Ending) -> Vec<u8> {
+        let (at, terminated) = self.unterminated.unwrap_or((self.body.len(), self.records));
         let mut body = Vec::with_capacity(self.body.len() + 64);
         put_bytes(&mut body, path_session.as_bytes());
         put_number(&mut body, u64::from(resumable));
-        put_number(&mut body, self.records);
-        body.extend_from_slice(&self.body);
+        put_number(&mut body, terminated);
+        body.extend_from_slice(&self.body[..at]);
+        if ending.unterminated_from.is_none() && ending.skips.is_empty() {
+            return body;
+        }
+        put_number(
+            &mut body,
+            ending.unterminated_from.map_or(0, |from| from as u64 + 1),
+        );
+        put_number(&mut body, self.records - terminated);
+        body.extend_from_slice(&self.body[at..]);
+        put_number(&mut body, ending.skips.len() as u64);
+        for (line, kind, detail) in &ending.skips {
+            put_number(&mut body, u64::from(*line));
+            put_number(&mut body, kind.code());
+            put_bytes(&mut body, detail.as_bytes());
+        }
         body
     }
 }
@@ -308,87 +398,112 @@ impl<'a> Stored<'a> {
         })
     }
 
-    fn replay<E>(
+    /// Visits every record with whether its line was terminated, and returns what follows them.
+    fn replay(
         &self,
         path_session: &Arc<str>,
-        build: &mut Build<'_, E>,
-        entries: &mut Vec<E>,
-        mut encoder: Option<&mut Encoder>,
-    ) -> Option<()> {
-        let mut decoder = Decoder(self.body);
-        let mut strings = Vec::new();
-        let mut session = Arc::clone(path_session);
-        let mut timestamp = 0_i64;
+        mut visit: impl FnMut(DedupKey, Admitted<'_>, &[u8], bool),
+    ) -> Option<Ending> {
+        let mut records = Records {
+            decoder: Decoder(self.body),
+            strings: Vec::new(),
+            path_session,
+            session: Arc::clone(path_session),
+            timestamp: 0,
+        };
         for _ in 0..self.records {
-            let flags = decoder.number()?;
-            let delta = decoder.number()?;
-            timestamp =
-                timestamp.wrapping_add((delta >> 1).cast_signed() ^ -(delta & 1).cast_signed());
-            let timestamp_text = decoder.str()?;
-            let version = take_text(&mut decoder, &mut strings)?;
-            let recorded_session = take_text(&mut decoder, &mut strings)?;
-            let message_id = take_text(&mut decoder, &mut strings)?;
-            let request_id = take_text(&mut decoder, &mut strings)?;
-            let model = take_text(&mut decoder, &mut strings)?;
-            let usage = take_usage(&mut decoder)?;
-            let cost = if flags & COST != 0 {
-                Some(f64::from_le_bytes(decoder.word()?))
-            } else {
-                None
-            };
-            let response = if flags & RESPONSE != 0 {
-                std::num::NonZeroU64::new(u64::from_le_bytes(decoder.word()?))
-            } else {
-                None
-            };
-            let line = if flags & LINE != 0 {
-                decoder.bytes()?
-            } else {
-                &[]
-            };
-            let mut advisors = AdvisorUsages::default();
-            for _ in 0..decoder.number()? {
-                advisors.usages.push(AdvisorUsage {
-                    model: take_text(&mut decoder, &mut strings)??.to_owned(),
-                    usage: take_usage(&mut decoder)?,
-                });
-            }
-            let session_id = match recorded_session {
-                Some(recorded) => {
-                    if session.as_ref() != recorded {
-                        session = Arc::from(recorded);
-                    }
-                    Arc::clone(&session)
-                }
-                None => Arc::clone(path_session),
-            };
-            let timestamp = TimestampMs::from_millis(timestamp);
-            let key = DedupKey {
-                timestamp,
-                session_id,
-                message_id: message_id.map(Box::from),
-                request: Request::new(request_id.map(str::to_owned), response),
-            };
-            let admitted = Admitted {
-                record: ClaudeUsageRecord::restored(
-                    Cow::Borrowed(timestamp_text),
-                    usage,
-                    model.map(str::to_owned),
-                    version.map(Cow::Borrowed),
-                    recorded_session.map(Cow::Borrowed),
-                    cost,
-                    bits_option(flags >> SIDECHAIN_SHIFT),
-                    bits_option(flags >> API_ERROR_SHIFT),
-                ),
-                timestamp,
-                advisors,
-            };
-            if let Some(encoder) = &mut encoder {
-                encoder.push(&key, &admitted, line);
-            }
-            build(key, admitted, line, entries);
+            let (key, admitted, line) = records.next()?;
+            visit(key, admitted, line, true);
         }
-        decoder.0.is_empty().then_some(())
+        if records.decoder.0.is_empty() {
+            return Some(Ending::default());
+        }
+        let unterminated = usize::try_from(records.decoder.number()?).ok()?;
+        for _ in 0..records.decoder.number()? {
+            let (key, admitted, line) = records.next()?;
+            visit(key, admitted, line, false);
+        }
+        let mut ending = Ending::take(&mut records.decoder)?;
+        ending.unterminated_from = unterminated.checked_sub(1);
+        records.decoder.0.is_empty().then_some(ending)
+    }
+}
+
+struct Records<'a, 's> {
+    decoder: Decoder<'a>,
+    strings: Vec<&'a str>,
+    path_session: &'s Arc<str>,
+    session: Arc<str>,
+    timestamp: i64,
+}
+
+impl<'a> Records<'a, '_> {
+    fn next(&mut self) -> Option<(DedupKey, Admitted<'a>, &'a [u8])> {
+        let flags = self.decoder.number()?;
+        let delta = self.decoder.number()?;
+        self.timestamp = self
+            .timestamp
+            .wrapping_add((delta >> 1).cast_signed() ^ -(delta & 1).cast_signed());
+        let timestamp_text = self.decoder.str()?;
+        let version = take_text(&mut self.decoder, &mut self.strings)?;
+        let recorded_session = take_text(&mut self.decoder, &mut self.strings)?;
+        let message_id = take_text(&mut self.decoder, &mut self.strings)?;
+        let request_id = take_text(&mut self.decoder, &mut self.strings)?;
+        let model = take_text(&mut self.decoder, &mut self.strings)?;
+        let usage = take_usage(&mut self.decoder)?;
+        let cost = if flags & COST != 0 {
+            Some(f64::from_le_bytes(self.decoder.word()?))
+        } else {
+            None
+        };
+        let response = if flags & RESPONSE != 0 {
+            std::num::NonZeroU64::new(u64::from_le_bytes(self.decoder.word()?))
+        } else {
+            None
+        };
+        let line = if flags & LINE != 0 {
+            self.decoder.bytes()?
+        } else {
+            &[]
+        };
+        let mut advisors = AdvisorUsages::default();
+        for _ in 0..self.decoder.number()? {
+            advisors.usages.push(AdvisorUsage {
+                model: take_text(&mut self.decoder, &mut self.strings)??.to_owned(),
+                usage: take_usage(&mut self.decoder)?,
+            });
+        }
+        let session_id = match recorded_session {
+            Some(recorded) => {
+                if self.session.as_ref() != recorded {
+                    self.session = Arc::from(recorded);
+                }
+                Arc::clone(&self.session)
+            }
+            None => Arc::clone(self.path_session),
+        };
+        let timestamp = TimestampMs::from_millis(self.timestamp);
+        let key = DedupKey {
+            timestamp,
+            session_id,
+            message_id: message_id.map(Box::from),
+            request: Request::new(request_id.map(str::to_owned), response),
+        };
+        let admitted = Admitted {
+            record: ClaudeUsageRecord::restored(
+                Cow::Borrowed(timestamp_text),
+                usage,
+                model.map(str::to_owned),
+                version.map(Cow::Borrowed),
+                recorded_session.map(Cow::Borrowed),
+                cost,
+                bits_option(flags >> SIDECHAIN_SHIFT),
+                bits_option(flags >> API_ERROR_SHIFT),
+            ),
+            timestamp,
+            advisors,
+        };
+        Some((key, admitted, line))
     }
 }
 
