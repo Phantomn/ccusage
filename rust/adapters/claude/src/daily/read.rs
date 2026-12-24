@@ -2,6 +2,7 @@ use ccusage_adapter_common::{
     claims::NativeSessions,
     json::JsonText,
     jsonl::{self, Interruption, ReadPolicy},
+    unit_cache::Reading,
 };
 use ccusage_core::{Diagnostics, SkipKind};
 use std::{
@@ -28,6 +29,8 @@ use super::{
     record::{ClaudeUsageRecord, is_valid_usage_record},
     response_chain::ResponseChains,
 };
+
+mod cached;
 
 pub(super) const READ_POLICY: ReadPolicy = ReadPolicy {
     capacity: 256 * 1024,
@@ -97,22 +100,17 @@ pub(super) fn admit<'a>(json: &'a JsonText<'a>) -> std::result::Result<Admitted<
     })
 }
 
-pub(super) fn read_daily_usage_file_with_diagnostics(
+pub(super) fn read_daily_usage_file_with_diagnostics<'a>(
     path: &Path,
     projects_root: Option<&Path>,
     tz: &JiffTimeZone,
     pricing: PriceTable<'_>,
-    diagnostics: &Diagnostics,
+    reading: impl Into<Reading<'a>>,
 ) -> Vec<ClaudeEntry> {
     let mut models = DisplayModels::default();
-    read_usage_file(
-        path,
-        projects_root,
-        tz,
-        pricing,
-        diagnostics,
-        |parsed, _| parsed.into_daily(&mut models),
-    )
+    read_usage_file(path, projects_root, tz, pricing, reading, |parsed, _| {
+        parsed.into_daily(&mut models)
+    })
 }
 
 struct FilePricing<'a> {
@@ -156,12 +154,12 @@ impl FilePricing<'_> {
     }
 }
 
-pub(crate) fn read_usage_file<E>(
+pub(crate) fn read_usage_file<'a, E>(
     path: &Path,
     projects_root: Option<&Path>,
     tz: &JiffTimeZone,
     pricing: PriceTable<'_>,
-    diagnostics: &Diagnostics,
+    reading: impl Into<Reading<'a>>,
     mut build: impl FnMut(ParsedUsage<'_>, &[u8]) -> E,
 ) -> Vec<E> {
     let project: Arc<str> = Arc::from(extract_project(path, projects_root));
@@ -172,7 +170,7 @@ pub(crate) fn read_usage_file<E>(
     read_dedup_records(
         path,
         projects_root,
-        diagnostics,
+        reading.into(),
         |key, admitted, line, entries| {
             let Admitted {
                 record: data,
@@ -298,34 +296,29 @@ impl DedupEntry for ClaimEntry {
 pub(crate) fn read_claim_entries(
     path: &Path,
     projects_root: Option<&Path>,
-    diagnostics: &Diagnostics,
+    reading: Reading<'_>,
 ) -> Vec<ClaimEntry> {
-    read_dedup_records(
-        path,
-        projects_root,
-        diagnostics,
-        |key, admitted, _, entries| {
-            let Admitted {
-                record, advisors, ..
-            } = admitted;
-            let is_sidechain = record.is_sidechain == Some(true);
-            let parent = entries.len();
+    read_dedup_records(path, projects_root, reading, |key, admitted, _, entries| {
+        let Admitted {
+            record, advisors, ..
+        } = admitted;
+        let is_sidechain = record.is_sidechain == Some(true);
+        let parent = entries.len();
+        entries.push(ClaimEntry {
+            key,
+            usage: record.message.usage.usage,
+            is_sidechain,
+            records_cost: record.cost_usd.is_some(),
+        });
+        for (index, advisor) in advisors.usages.into_iter().enumerate() {
             entries.push(ClaimEntry {
-                key,
-                usage: record.message.usage.usage,
+                key: entries[parent].key.advisor(index),
+                usage: advisor.usage,
                 is_sidechain,
-                records_cost: record.cost_usd.is_some(),
+                records_cost: false,
             });
-            for (index, advisor) in advisors.usages.into_iter().enumerate() {
-                entries.push(ClaimEntry {
-                    key: entries[parent].key.advisor(index),
-                    usage: advisor.usage,
-                    is_sidechain,
-                    records_cost: false,
-                });
-            }
-        },
-    )
+        }
+    })
 }
 
 pub(crate) fn find_mirror_sessions(
@@ -368,15 +361,56 @@ pub(crate) fn find_mirror_sessions(
 fn read_dedup_records<E>(
     path: &Path,
     projects_root: Option<&Path>,
-    diagnostics: &Diagnostics,
+    reading: Reading<'_>,
     mut build: impl FnMut(DedupKey, Admitted<'_>, &[u8], &mut Vec<E>),
 ) -> Vec<E> {
     let (path_session_id, _) = crate::paths::extract_session_parts(path, projects_root);
     let path_session_id: Arc<str> = Arc::from(path_session_id);
-    let mut recorded_session_id = Arc::clone(&path_session_id);
+    if let Some(cache) = reading.cache {
+        return cached::read(
+            path,
+            &path_session_id,
+            cache,
+            reading.diagnostics,
+            &mut build,
+        );
+    }
     let mut entries = Vec::new();
-    let mut response_chains = ResponseChains::new(&path_session_id);
-    let _ = jsonl::read(path, Some(diagnostics), READ_POLICY, |current, _, _| {
+    scan_records(
+        path,
+        &path_session_id,
+        0,
+        reading.diagnostics,
+        |key, admitted, line, _| build(key, admitted, line, &mut entries),
+    );
+    entries
+}
+
+struct Scan {
+    /// Bytes read through the last line terminator.
+    terminated_bytes: u64,
+    /// Whether lines appended later parse the same without the lines read so far.
+    resumable: bool,
+}
+
+fn scan_records(
+    path: &Path,
+    path_session_id: &Arc<str>,
+    offset: u64,
+    diagnostics: &Diagnostics,
+    mut visit: impl FnMut(DedupKey, Admitted<'_>, &[u8], bool),
+) -> Scan {
+    let mut recorded_session_id = Arc::clone(path_session_id);
+    let mut response_chains = ResponseChains::new(path_session_id);
+    let mut terminated_bytes = 0;
+    let policy = ReadPolicy {
+        offset,
+        ..READ_POLICY
+    };
+    let _ = jsonl::read(path, Some(diagnostics), policy, |current, _, _| {
+        if !current.unterminated() {
+            terminated_bytes += current.raw.len() as u64;
+        }
         let line = current.bytes();
         let Admitted {
             record: mut data,
@@ -417,7 +451,7 @@ fn read_dedup_records<E>(
                 return ControlFlow::Continue(());
             }
         };
-        if data.is_fork_copy(&path_session_id) {
+        if data.is_fork_copy(path_session_id) {
             return ControlFlow::Continue(());
         }
         for _ in 0..advisors.malformed {
@@ -435,7 +469,7 @@ fn read_dedup_records<E>(
             }
             Arc::clone(&recorded_session_id)
         } else {
-            Arc::clone(&path_session_id)
+            Arc::clone(path_session_id)
         };
         let response = match (&data.request_id, &data.message.id) {
             (None, Some(message_id)) => {
@@ -449,7 +483,7 @@ fn read_dedup_records<E>(
             message_id: data.message.id.take().map(String::into_boxed_str),
             request: Request::new(data.request_id.take(), response),
         };
-        build(
+        visit(
             key,
             Admitted {
                 record: data,
@@ -457,9 +491,12 @@ fn read_dedup_records<E>(
                 advisors,
             },
             line,
-            &mut entries,
+            !current.unterminated(),
         );
         ControlFlow::<()>::Continue(())
     });
-    entries
+    Scan {
+        terminated_bytes,
+        resumable: !response_chains.is_tracking(),
+    }
 }

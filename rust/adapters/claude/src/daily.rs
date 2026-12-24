@@ -1,3 +1,4 @@
+use ccusage_adapter_common::unit_cache::{Reading, UnitCache};
 use ccusage_core::Diagnostics;
 use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
@@ -57,13 +58,18 @@ pub(super) fn load_daily_entries(
     let context = UsageLoadContext::new(shared);
     let projects_roots = projects_roots(&paths);
     let mut pruned = Vec::new();
+    let cache = UnitCache::open("claude");
+    let reading = Reading {
+        diagnostics,
+        cache: cache.as_ref(),
+    };
     let read = |file: &PathBuf| {
         read_daily_usage_file_with_diagnostics(
             file,
             containing_projects_root(file, &projects_roots),
             context.window().timezone(),
             context.table(),
-            diagnostics,
+            reading,
         )
     };
     let loaded_files = if shared.since.is_some() {
@@ -97,13 +103,18 @@ pub(super) fn load_claiming_daily_entries(
     diagnostics: &Diagnostics,
 ) -> Result<(DailyEntries, MainThreadSessions)> {
     let context = UsageLoadContext::new(shared);
-    let loaded = read_claiming_files(shared, project, diagnostics, |file, root| {
+    let cache = UnitCache::open("claude");
+    let reading = Reading {
+        diagnostics,
+        cache: cache.as_ref(),
+    };
+    let loaded = read_claiming_files(shared, project, reading, |file, root| {
         read_daily_usage_file_with_diagnostics(
             file,
             root,
             context.window().timezone(),
             context.table(),
-            diagnostics,
+            reading,
         )
     })?;
     Ok((

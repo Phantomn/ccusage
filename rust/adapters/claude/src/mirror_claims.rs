@@ -4,7 +4,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ccusage_adapter_common::{claims::NativeSessions, dir_entries, read_discovered_paths};
+use ccusage_adapter_common::{
+    claims::NativeSessions,
+    dir_entries, read_discovered_paths,
+    unit_cache::{Reading, UnitCache},
+};
 use ccusage_core::{Diagnostics, ReportWindow, Result, cli::SharedArgs};
 
 use crate::{
@@ -27,13 +31,18 @@ pub(super) struct ClaimingFiles<E> {
 pub(super) fn read_claiming_files<E: DedupEntry + Send>(
     shared: &SharedArgs,
     project: &str,
-    diagnostics: &Diagnostics,
+    reading: Reading<'_>,
     read_report: impl Fn(&Path, Option<&Path>) -> Vec<E> + Sync,
 ) -> Result<ClaimingFiles<E>> {
     let paths = claude_paths()?;
     let roots = projects_roots(&paths);
     let mut files = Vec::new();
-    visit_usage_files(&paths, None, &mut |file| files.push(file), diagnostics);
+    visit_usage_files(
+        &paths,
+        None,
+        &mut |file| files.push(file),
+        reading.diagnostics,
+    );
     let report_paths = files
         .iter()
         .filter(|file| extract_project(file, containing_projects_root(file, &roots)) == project)
@@ -55,7 +64,7 @@ pub(super) fn read_claiming_files<E: DedupEntry + Send>(
                     .then(|| entries.iter().map(ClaimEntry::from_entry).collect());
                 (Some(entries), claims)
             } else {
-                (None, Some(read_claim_entries(file, root, diagnostics)))
+                (None, Some(read_claim_entries(file, root, reading)))
             }
         },
     );
@@ -93,9 +102,13 @@ pub(super) fn scan_windowed_sessions(
 ) -> Result<MainThreadSessions> {
     let paths = claude_paths()?;
     let roots = projects_roots(&paths);
-    let read = |file: &PathBuf| {
-        read_claim_entries(file, containing_projects_root(file, &roots), diagnostics)
+    let cache = UnitCache::open("claude");
+    let reading = Reading {
+        diagnostics,
+        cache: cache.as_ref(),
     };
+    let read =
+        |file: &PathBuf| read_claim_entries(file, containing_projects_root(file, &roots), reading);
     let files = if shared.since.is_some() {
         read_usage_files_since(
             &paths,

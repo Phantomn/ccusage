@@ -106,7 +106,39 @@ pub(crate) struct ClaudeUsageRecord<'a> {
     pub(super) is_api_error_message: Option<bool>,
 }
 
-impl ClaudeUsageRecord<'_> {
+impl<'a> ClaudeUsageRecord<'a> {
+    /// Rebuilds a record that was admitted before, without the identifiers its dedup key already took.
+    #[expect(clippy::too_many_arguments, reason = "one argument per stored field")]
+    pub(super) fn restored(
+        timestamp: Cow<'a, str>,
+        usage: TokenUsageRaw,
+        model: Option<String>,
+        version: Option<Cow<'a, str>>,
+        session_id: Option<Cow<'a, str>>,
+        cost_usd: Option<f64>,
+        is_sidechain: Option<bool>,
+        is_api_error_message: Option<bool>,
+    ) -> Self {
+        Self {
+            timestamp,
+            message: ClaudeUsageMessage {
+                usage: IteratedTokenUsage {
+                    usage,
+                    has_advisor_iteration: false,
+                },
+                model,
+                id: None,
+            },
+            version,
+            session_id,
+            forked_from: None,
+            cost_usd,
+            request_id: None,
+            is_sidechain,
+            is_api_error_message,
+        }
+    }
+
     pub(super) fn is_fork_copy(&self, path_session_id: &str) -> bool {
         let Some(parent_session_id) = self.forked_from.as_deref() else {
             return false;

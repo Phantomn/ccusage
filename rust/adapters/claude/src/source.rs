@@ -4,6 +4,7 @@ use ccusage_adapter_common::{
     claims::{ClaudeClaimsTx, ClaudeCounted, NativeSessions},
     rows::{summarize_entry_sessions, summary_rows},
     source::{LoadKind, LoadRequest, LoadedRows, UsageSource},
+    unit_cache::{Reading, UnitCache},
 };
 use ccusage_core::{Diagnostics, ReportWindow, Result, cli::SharedArgs};
 
@@ -91,20 +92,21 @@ impl Claude {
                 || {
                     if let Some(project) = joint_project {
                         let context = UsageLoadContext::new(&load_shared);
-                        let loaded = read_claiming_files(
-                            &load_shared,
-                            project,
-                            &diagnostics,
-                            |file, root| {
+                        let cache = UnitCache::open("claude");
+                        let reading = Reading {
+                            diagnostics: &diagnostics,
+                            cache: cache.as_ref(),
+                        };
+                        let loaded =
+                            read_claiming_files(&load_shared, project, reading, |file, root| {
                                 read_usage_file_with_diagnostics(
                                     file,
                                     root,
                                     context.window().timezone(),
                                     context.table(),
-                                    &diagnostics,
+                                    reading,
                                 )
-                            },
-                        )?;
+                            })?;
                         let (mut entries, mut copies) = dedupe_files(loaded.report);
                         let detected = !entries.is_empty() || loaded.pruned_usage;
                         retain_copied_entries(
