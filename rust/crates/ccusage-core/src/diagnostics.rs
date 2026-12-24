@@ -264,6 +264,11 @@ impl Diagnostics {
         Self::new(self.source)
     }
 
+    pub fn is_empty(&self) -> bool {
+        let state = self.state();
+        state.notes.is_empty() && state.tallies.iter().all(|tally| tally.units.is_empty())
+    }
+
     pub fn source(&self) -> &'static str {
         self.source
     }

@@ -79,6 +79,12 @@ Specifies where ccusage should look for Claude Code data. See [Claude Code](/gui
 
 `CCUSAGE_TELEMETRY_DISABLED`, `DO_NOT_TRACK`, and `CI` disable the anonymous daily usage ping when their value is non-empty and is neither `0` nor `false`. The comparison ignores surrounding whitespace, and `false` is case-insensitive. `CCUSAGE_TELEMETRY_DEBUG=1` prints the payload instead of sending it. See [Telemetry](/guide/telemetry) for exactly what is sent.
 
+## CCUSAGE_USAGE_CACHE
+
+Set `CCUSAGE_USAGE_CACHE=1` to keep what ccusage reads from Claude Code and Codex logs in `$XDG_CACHE_HOME/ccusage` (`~/.cache/ccusage` by default). Later reports skip unchanged logs and read only what was appended to the others. The logs stay the source of truth: a damaged or outdated cache entry is read again from its log, each ccusage release starts with an empty cache, and deleting the directory is always safe.
+
+The cache holds session IDs, log paths, model names, timestamps, token counts, and the raw text of API error records and of lines ccusage could not parse. Only your user can read it. It is off by default.
+
 ## LOG_LEVEL
 
 Controls warnings, progress, and pricing logs. `LOG_LEVEL=0` also hides table titles; table rows and JSON data are unchanged. `--debug` still prints skipped-input details.

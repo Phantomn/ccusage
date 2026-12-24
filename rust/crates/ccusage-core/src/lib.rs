@@ -73,6 +73,18 @@ pub fn debug_log(shared: &SharedArgs, message: impl AsRef<str>) {
     }
 }
 
+static APP_VERSION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Sets the release that [`app_version`] reports. The first call wins.
+pub fn set_app_version(version: &'static str) {
+    let _ = APP_VERSION.set(version);
+}
+
+/// Returns the running release, or an empty string before [`set_app_version`].
+pub fn app_version() -> &'static str {
+    APP_VERSION.get().copied().unwrap_or_default()
+}
+
 pub fn log_level() -> Option<u8> {
     Environment::current()
         .var("LOG_LEVEL")

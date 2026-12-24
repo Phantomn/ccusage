@@ -1,4 +1,7 @@
-use ccusage_adapter_common::{DiscoverFiles, DiscoveredFile, read_discovered_files};
+use ccusage_adapter_common::{
+    DiscoverFiles, DiscoveredFile, read_discovered_files,
+    unit_cache::{Reading, UnitCache},
+};
 use ccusage_core::{Diagnostics, PricingMap};
 use std::{
     collections::BTreeMap,
@@ -29,7 +32,7 @@ struct CodexAggregateRun<'a> {
     shared: &'a SharedArgs,
     replay: &'a CodexReplayPlan,
     file_offset: usize,
-    diagnostics: &'a Diagnostics,
+    reading: Reading<'a>,
 }
 
 pub(super) fn load_groups_with_diagnostics(
@@ -66,7 +69,10 @@ pub(super) fn load_groups_from_sources_with_diagnostics(
         kind,
         start_of_week,
         pricing,
-        diagnostics,
+        Reading {
+            diagnostics,
+            cache: UnitCache::open("codex").as_ref(),
+        },
         &mut discover,
     )
 }
@@ -131,7 +137,10 @@ pub(super) fn load_groups_from_file_selection(
         shared,
         kind,
         pricing,
-        diagnostics,
+        Reading {
+            diagnostics,
+            cache: UnitCache::open("codex").as_ref(),
+        },
     )
 }
 
@@ -141,7 +150,7 @@ fn aggregate_file_groups(
     shared: &SharedArgs,
     kind: AgentReportKind,
     pricing: Option<&PricingMap>,
-    diagnostics: &Diagnostics,
+    reading: Reading<'_>,
 ) -> Result<BTreeMap<String, CodexGroup>> {
     let filtered = selected
         .iter()
@@ -158,7 +167,7 @@ fn aggregate_file_groups(
             kind,
             WeekDay::Monday,
             pricing,
-            diagnostics,
+            reading,
             &mut |emit| {
                 for (group, (_, files)) in selected.iter().enumerate() {
                     for file in *files {
@@ -178,9 +187,9 @@ fn aggregate_file_groups(
         &selected_paths,
         available.iter().copied(),
         shared.single_thread,
-        diagnostics,
+        reading,
     );
-    aggregate_planned(selected, shared, kind, pricing, diagnostics, &replay)
+    aggregate_planned(selected, shared, kind, pricing, reading, &replay)
 }
 
 fn aggregate_planned(
@@ -188,7 +197,7 @@ fn aggregate_planned(
     shared: &SharedArgs,
     kind: AgentReportKind,
     pricing: Option<&PricingMap>,
-    diagnostics: &Diagnostics,
+    reading: Reading<'_>,
     replay: &CodexReplayPlan,
 ) -> Result<BTreeMap<String, CodexGroup>> {
     let seen = CodexDedupe::new(selected.iter().map(|(_, files)| files.len()).sum(), pricing);
@@ -201,7 +210,7 @@ fn aggregate_planned(
             shared,
             replay,
             file_offset,
-            diagnostics,
+            reading,
         };
         aggregate_files_with_dedupe(&run, &seen)?;
         file_offset += files.len();
@@ -215,7 +224,7 @@ fn aggregate_discovered(
     kind: AgentReportKind,
     start_of_week: WeekDay,
     pricing: Option<&PricingMap>,
-    diagnostics: &Diagnostics,
+    reading: Reading<'_>,
     discover: &mut DiscoverFiles<'_>,
 ) -> Result<(BTreeMap<String, CodexGroup>, bool)> {
     let seen = CodexDedupe::new(usize::MAX, pricing);
@@ -227,7 +236,7 @@ fn aggregate_discovered(
             .is_none_or(|filter| filter.contains_file(source.dir(), &file.path))
             .then(|| -> Result<_> {
                 let mut metadata =
-                    fold_rollout(&seen, None, source, &file.path, file.index, diagnostics)?;
+                    fold_rollout(&seen, None, source, &file.path, file.index, reading)?;
                 if let Some(meta) = &mut metadata {
                     histories
                         .lock()
@@ -295,10 +304,10 @@ fn aggregate_discovered(
                     .map(|source| source.dir())
                     .zip(available.iter().map(Vec::as_slice)),
                 shared.single_thread,
-                diagnostics,
+                reading,
             )
         } else {
-            CodexReplayPlan::new(replay_files, None, shared.single_thread, diagnostics)
+            CodexReplayPlan::new(replay_files, None, shared.single_thread, reading)
         };
         seen.record_lineage_edges(replay.lineage_edges())?;
         ccusage_adapter_common::map_parallel(
@@ -312,7 +321,7 @@ fn aggregate_discovered(
                     sources[file.group],
                     &file.path,
                     file.index,
-                    diagnostics,
+                    reading,
                 )
                 .map(|_| ())
             },
@@ -336,6 +345,7 @@ fn aggregate_discovered(
             seen.record_lineage_edges(&replay::read_lineage_edges(
                 &excluded,
                 shared.single_thread,
+                reading.cache,
             ))?;
         }
     }
@@ -362,7 +372,7 @@ fn aggregate_files_with_dedupe(run: &CodexAggregateRun<'_>, seen: &CodexDedupe<'
                     run.source,
                     &run.files[index],
                     run.file_offset + index,
-                    run.diagnostics,
+                    run.reading,
                 )?;
             }
             Ok(())
@@ -378,7 +388,7 @@ fn fold_rollout(
     source: &paths::CodexUsageSource,
     path: &Path,
     index: usize,
-    diagnostics: &Diagnostics,
+    reading: Reading<'_>,
 ) -> Result<Option<CodexSessionMetadata>> {
     let mut provenance = CodexEventProvenance::new(index, source.configured_tier);
     let mut result = Ok(());
@@ -397,10 +407,10 @@ fn fold_rollout(
             path,
             replay.fork_replay(path),
             &mut visit,
-            diagnostics,
+            reading,
         )
     } else {
-        parser::visit_codex_session_file_unless_fork(source.dir(), path, &mut visit, diagnostics)
+        parser::visit_codex_session_file_unless_fork(source.dir(), path, &mut visit, reading)
     };
     result?;
     if let Some(metadata) = &metadata {

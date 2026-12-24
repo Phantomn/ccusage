@@ -23,12 +23,17 @@ use crate::{
 };
 
 mod lenient;
+#[cfg(feature = "sqlite")]
+mod skim;
 
 pub use lenient::{
     FieldName, FirstField, LenientSeq, LenientString, lenient_array, lenient_array_field,
     lenient_f64, lenient_i64, lenient_object, lenient_optional_u64, lenient_u64, lenient_vec,
     non_empty_string,
 };
+
+#[cfg(feature = "sqlite")]
+pub use skim::{Keep, Skim, read_skimmed};
 
 const DEFAULT_BUFFER_SIZE: usize = 8 * 1024;
 // NOTE(2026-11-21, #2487): Codex starts with 128 KiB and doubles the buffer, so 1 MiB covers three doublings. Budget roughly one extra oversized allocation per file with a line over the cap to avoid retaining the largest buffer across every worker.
@@ -66,6 +71,10 @@ impl Lines {
 
 #[derive(Clone, Copy)]
 pub struct ReadPolicy {
+    /// Where to start in a plain file, just after a line terminator.
+    pub offset: u64,
+    /// Lines before `offset`.
+    pub skipped_lines: usize,
     pub capacity: usize,
     pub compressed: bool,
     pub retry_missing: Option<fn(&Path) -> PathBuf>,
@@ -77,6 +86,8 @@ pub struct ReadPolicy {
 
 impl ReadPolicy {
     pub const PLAIN: Self = Self {
+        offset: 0,
+        skipped_lines: 0,
         capacity: DEFAULT_BUFFER_SIZE,
         compressed: false,
         retry_missing: None,
@@ -251,8 +262,14 @@ fn read_with(
     };
     let local = staged.as_ref().or(diagnostics);
     let capacity = policy.capacity.max(1);
+    if policy.offset > 0
+        && let Input::Plain(file) = &input
+    {
+        let mut file = file;
+        file.seek(SeekFrom::Start(policy.offset))?;
+    }
     let mut reader = line_reader(capacity, input);
-    let mut index = 0;
+    let mut index = policy.skipped_lines;
     let failure = loop {
         match reader.next_line() {
             Ok(Some(raw)) => {

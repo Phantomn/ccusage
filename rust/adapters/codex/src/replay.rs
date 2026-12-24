@@ -1,4 +1,8 @@
-use ccusage_adapter_common::{json::JsonText, jsonl};
+use ccusage_adapter_common::{
+    json::JsonText,
+    jsonl,
+    unit_cache::{Reading, UnitCache},
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::ControlFlow,
@@ -13,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    parser::{CodexForkReplay, codex_timestamp_instant, read_parent_history},
+    parser::{CodexForkReplay, ROLLOUT_SKIM, codex_timestamp_instant, read_parent_history},
     reader::{PROBE_BUFFER_SIZE, rollout_policy},
     types::CodexSessionMeta,
 };
@@ -132,50 +136,40 @@ pub(super) struct CodexReplayFile<'a> {
 }
 
 impl CodexReplayPlan {
-    pub(super) fn for_selection<'a>(
+    pub(super) fn for_selection<'a, 'r>(
         selected: &[(&'a Path, &'a [PathBuf])],
         available: impl IntoIterator<Item = (&'a Path, &'a [PathBuf])>,
         single_thread: bool,
-        diagnostics: &Diagnostics,
+        reading: impl Into<Reading<'r>>,
     ) -> Self {
+        let reading = reading.into();
         let mut failed_parent_ids = HashSet::new();
         let files = read_replay_files(
             &collect_replay_files(selected.iter().copied()),
             single_thread,
-            Some(diagnostics),
+            Some(reading.diagnostics),
+            reading.cache,
             &mut failed_parent_ids,
         );
-        Self::for_metadata(
-            files,
-            available,
-            single_thread,
-            diagnostics,
-            failed_parent_ids,
-        )
+        Self::for_metadata(files, available, single_thread, reading, failed_parent_ids)
     }
 
     pub(super) fn for_probes<'a>(
         probes: Vec<ReplayProbe<'a>>,
         available: impl IntoIterator<Item = (&'a Path, &'a [PathBuf])>,
         single_thread: bool,
-        diagnostics: &Diagnostics,
+        reading: Reading<'_>,
     ) -> Self {
         let mut failed_parent_ids = HashSet::new();
         let files = decode_probes(probes, &mut failed_parent_ids);
-        Self::for_metadata(
-            files,
-            available,
-            single_thread,
-            diagnostics,
-            failed_parent_ids,
-        )
+        Self::for_metadata(files, available, single_thread, reading, failed_parent_ids)
     }
 
     fn for_metadata<'a>(
         files: Vec<CodexReplayFile<'a>>,
         available: impl IntoIterator<Item = (&'a Path, &'a [PathBuf])>,
         single_thread: bool,
-        diagnostics: &Diagnostics,
+        reading: Reading<'_>,
         mut failed_parent_ids: HashSet<String>,
     ) -> Self {
         let children = files
@@ -199,7 +193,13 @@ impl CodexReplayPlan {
             .into_iter()
             .filter(|(path, _)| !metadata.contains_key(path))
             .collect::<Vec<_>>();
-        for file in read_replay_files(&missing, single_thread, None, &mut failed_parent_ids) {
+        for file in read_replay_files(
+            &missing,
+            single_thread,
+            None,
+            reading.cache,
+            &mut failed_parent_ids,
+        ) {
             metadata.insert(file.path.clone(), file);
         }
         let files = available
@@ -211,7 +211,7 @@ impl CodexReplayPlan {
             files,
             Some((&children, &failed_parent_ids)),
             single_thread,
-            diagnostics,
+            reading,
         )
     }
 
@@ -219,7 +219,7 @@ impl CodexReplayPlan {
         files: Vec<CodexReplayFile<'_>>,
         selection: Option<(&HashSet<PathBuf>, &HashSet<String>)>,
         single_thread: bool,
-        diagnostics: &Diagnostics,
+        reading: Reading<'_>,
     ) -> Self {
         let mut files_by_session_id = HashMap::<String, Vec<PathBuf>>::with_capacity(files.len());
         for file in &files {
@@ -239,7 +239,7 @@ impl CodexReplayPlan {
                 let unreadable = path.is_none()
                     && selection.is_some_and(|(_, failed)| failed.contains(parent_id));
                 if unreadable {
-                    diagnostics.record(Skip::unit(
+                    reading.record(Skip::unit(
                         &file.path,
                         SkipKind::UnreadableForkParent,
                         format_args!("parent session {parent_id}"),
@@ -284,7 +284,7 @@ impl CodexReplayPlan {
             &missing,
             single_thread,
             ccusage_adapter_common::Split::BySize(|(path, _)| path.as_path()),
-            |(path, dir)| (path.clone(), read_parent_history(dir, path, diagnostics)),
+            |(path, dir)| (path.clone(), read_parent_history(dir, path, reading)),
         ));
         Self {
             usage_by_parent,
@@ -382,8 +382,9 @@ fn lineage_edge(file: &CodexReplayFile<'_>) -> Option<(String, String)> {
 pub(super) fn read_lineage_edges(
     files: &[(PathBuf, &Path)],
     single_thread: bool,
+    cache: Option<&UnitCache>,
 ) -> Vec<(String, String)> {
-    read_replay_files(files, single_thread, None, &mut HashSet::new())
+    read_replay_files(files, single_thread, None, cache, &mut HashSet::new())
         .iter()
         .filter_map(lineage_edge)
         .collect()
@@ -393,13 +394,14 @@ fn read_replay_files<'a>(
     files: &[(PathBuf, &'a Path)],
     single_thread: bool,
     diagnostics: Option<&Diagnostics>,
+    cache: Option<&UnitCache>,
     failed_parent_ids: &mut HashSet<String>,
 ) -> Vec<CodexReplayFile<'a>> {
     let read = |(path, sessions_dir): &(PathBuf, &'a Path)| {
         (
             path.clone(),
             *sessions_dir,
-            read_codex_session_metadata(path, diagnostics),
+            read_codex_session_metadata(path, diagnostics, cache),
         )
     };
     let probes = ccusage_adapter_common::map_parallel(
@@ -462,9 +464,12 @@ impl CodexSessionMetadata {
 fn read_codex_session_metadata(
     path: &Path,
     diagnostics: Option<&Diagnostics>,
+    cache: Option<&UnitCache>,
 ) -> Option<CodexSessionMetadata> {
-    jsonl::read(
+    jsonl::read_skimmed(
         path,
+        cache,
+        &ROLLOUT_SKIM,
         diagnostics,
         rollout_policy(path, PROBE_BUFFER_SIZE, false),
         |line, _, _| ControlFlow::Break(session_metadata_from_line(path, line.raw)),

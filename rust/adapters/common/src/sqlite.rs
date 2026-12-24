@@ -14,8 +14,12 @@ static SQLITE_UTF8_ONLY: LazyLock<bool> = LazyLock::new(|| {
     )
 });
 
-pub fn open_read_only(path: &Path) -> Result<Connection, UnitError> {
+pub(crate) fn initialize() {
     LazyLock::force(&SQLITE_UTF8_ONLY);
+}
+
+pub fn open_read_only(path: &Path) -> Result<Connection, UnitError> {
+    initialize();
     let mut connection = Connection::open_with_flags(path, OpenFlags::new().with_read_only())
         .map_err(|error| UnitError::sqlite(SqliteStage::Setup, error.code))?;
     connection

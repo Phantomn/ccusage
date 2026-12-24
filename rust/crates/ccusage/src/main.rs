@@ -25,6 +25,7 @@ fn main() -> Result<ExitCode> {
     if telemetry::run_sender() {
         return Ok(ExitCode::SUCCESS);
     }
+    ccusage_core::set_app_version(env!("CCUSAGE_VERSION"));
     install_embedded_snapshots();
     pricing::set_json_fetcher(http::fetch_json);
     let command = match cli::parse() {

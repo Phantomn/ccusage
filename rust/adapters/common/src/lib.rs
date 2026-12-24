@@ -28,6 +28,8 @@ mod test_source;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod timestamps;
+#[cfg(feature = "sqlite")]
+pub mod unit_cache;
 pub mod units;
 
 #[cfg(any(test, feature = "testing"))]

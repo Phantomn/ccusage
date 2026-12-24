@@ -1,4 +1,4 @@
-use ccusage_adapter_common::{json::JsonText, jsonl};
+use ccusage_adapter_common::{json::JsonText, jsonl, unit_cache::Reading};
 use ccusage_core::{Diagnostics, Skip, SkipKind, fast::LinePrefilter};
 use std::{ops::ControlFlow, path::Path, sync::LazyLock};
 
@@ -20,12 +20,14 @@ use super::{
 mod exec;
 mod model;
 mod replay_filter;
+mod skim;
 mod timestamp;
 mod usage;
 
 use exec::add_codex_exec_event;
 use model::{codex_model_from_info, codex_model_from_payload, resolve_codex_usage_model};
 use replay_filter::{CodexOwnershipMarker, CodexReplayFilter, CodexReplayResolution};
+pub(super) use skim::ROLLOUT_SKIM;
 use timestamp::{codex_session_timestamp, codex_usage_timestamp, file_modified_timestamp};
 use usage::{codex_token_count_usage, malformed_token_count_field, normalize_codex_raw_usage};
 
@@ -98,7 +100,7 @@ pub(super) struct CodexForkReplay<'a> {
 pub(super) fn read_parent_history(
     sessions_dir: &Path,
     path: &Path,
-    diagnostics: &Diagnostics,
+    reading: Reading<'_>,
 ) -> ParentUsage {
     let mut history = Some(ParentUsage::default());
     visit_codex_session_file_inner(
@@ -107,7 +109,7 @@ pub(super) fn read_parent_history(
         None,
         &mut history,
         |_| {},
-        diagnostics,
+        reading,
         None,
     );
     history.expect("required parent history is retained")
@@ -127,16 +129,16 @@ pub(super) fn visit_codex_session_file_with_diagnostics(
         fork_replay,
         &mut None,
         visit,
-        diagnostics,
+        diagnostics.into(),
         None,
     );
 }
 
-pub(super) fn visit_codex_session_file_unless_fork(
+pub(super) fn visit_codex_session_file_unless_fork<'a>(
     sessions_dir: &Path,
     path: &Path,
     visit: impl FnMut(CodexTokenUsageEvent),
-    diagnostics: &Diagnostics,
+    reading: impl Into<Reading<'a>>,
 ) -> Option<CodexSessionMetadata> {
     let mut metadata = CodexSessionMetadata::default();
     let mut history = None;
@@ -146,7 +148,7 @@ pub(super) fn visit_codex_session_file_unless_fork(
         None,
         &mut history,
         visit,
-        diagnostics,
+        reading.into(),
         Some((&mut metadata, true)),
     );
     metadata.history = history.map(Box::new);
@@ -158,7 +160,7 @@ pub(super) fn visit_codex_session_file_with_metadata(
     path: &Path,
     fork_replay: Option<CodexForkReplay<'_>>,
     visit: impl FnMut(CodexTokenUsageEvent),
-    diagnostics: &Diagnostics,
+    reading: Reading<'_>,
 ) -> Option<CodexSessionMetadata> {
     let mut metadata = CodexSessionMetadata::default();
     let opened = visit_codex_session_file_inner(
@@ -167,7 +169,7 @@ pub(super) fn visit_codex_session_file_with_metadata(
         fork_replay,
         &mut None,
         visit,
-        diagnostics,
+        reading,
         Some((&mut metadata, false)),
     );
     opened.then_some(metadata)
@@ -179,9 +181,10 @@ fn visit_codex_session_file_inner(
     fork_replay: Option<CodexForkReplay<'_>>,
     history: &mut Option<ParentUsage>,
     mut emit: impl FnMut(CodexTokenUsageEvent),
-    diagnostics: &Diagnostics,
+    reading: Reading<'_>,
     mut first_line: Option<(&mut CodexSessionMetadata, bool)>,
 ) -> bool {
+    let diagnostics = reading.diagnostics;
     let session_id = codex_session_id(sessions_dir, path);
     let mut state = CodexSessionUsageState::default();
     let required = history.is_some();
@@ -193,8 +196,10 @@ fn visit_codex_session_file_inner(
     let mut missing_parent = None;
     let mut seen_session_meta = false;
 
-    let result = jsonl::read(
+    let result = jsonl::read_skimmed(
         path,
+        reading.cache,
+        &ROLLOUT_SKIM,
         Some(diagnostics),
         rollout_policy(path, READ_BUFFER_SIZE, true),
         |current, opened_path, _| {
